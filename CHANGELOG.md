@@ -3,6 +3,71 @@
 All notable changes to `n8n-nodes-euredact`. The euRedact core bundled in each
 release is named with it, since detection changes arrive through it.
 
+## 0.1.4 (2026-12-16)
+
+It bundles the euRedact core from the monorepo at this release: 1.2.0 plus
+the changes the SDKs release in 1.3, among them Cloud mode without a country
+(rules-engine#279), masking that hides a value's length (#293), Restore and
+inferred countries (#295) and review flags (#297).
+
+### Added
+
+- **Inferred countries** *(rules-engine#295)*. Without Countries, Check,
+  Detect and Redact write `inferredCountries`, as
+  `[{ "country": "BE", "score": 0.874 }]`, strongest first. The local rules
+  infer them from identifiers in the text. In Cloud mode, when the text has
+  none, the service infers them, since euredact-inference#470 is live. Not
+  in a tool's answer to an AI Agent.
+
+### Fixed
+
+- **Base URL without `https://`** *(rules-engine#295)*. `api.euredact.dev`
+  failed the credential test with a bare "ERR_INVALID_URL", and the node
+  refused it. Without a scheme, `https://` is now assumed in both;
+  `http://` is still only for localhost.
+- **An empty Text says so** *(rules-engine#295)*. When the Text expression
+  gave nothing for an item, such as a webhook body without that field, the
+  item stopped with "Text must be a string". It now says "'Text' is empty"
+  and points at the expression.
+- **Restore** (from the core, rules-engine#295): tokens a model wrote in
+  another case are restored, and a person's token with a letter the mapping
+  doesn't have gets the person's full name, not the id's value with the
+  letter glued on.
+- **`review.flags` covers what the local rules masked** *(rules-engine#297)*.
+  The flags came from the service alone, which sees the identifiers the local
+  rules masked only as placeholders. A text whose IBAN was redacted had no
+  `financial` flag. Now `flags` covers everything redacted.
+
+### Development
+
+- **n8n's lint command runs in a fresh clone** *(rules-engine#299)*. n8n's
+  review asks submitters to check their package with
+  `npx @n8n/node-cli@latest lint`. In a fresh clone of
+  github.com/euredact/n8n-nodes-euredact, it failed with "Cannot find package
+  '@n8n/node-cli'", because n8n's default `eslint.config.mjs` imports it from
+  the project. The export now lists `@n8n/node-cli` 1.6.3 as a devDependency
+  there, as n8n-nodes-starter does. The monorepo leaves it out (680 MB an
+  install). The publish workflow lints with it.
+- **Scanner pin:** `npm run scan`, the export and the publish workflow run
+  `@n8n/scan-community-package` 1.7.0, the current release.
+
+### Documentation
+
+- In the README: LLMs guess salutations because tokens hide gender; redact
+  before an AI Agent, not only through its tool, since in a live test a model
+  called the tool with text it made up; and in n8n 2.x, sub-workflows and
+  error workflows run only once published.
+
+### Changed
+
+- **Mask and Partial hide what they mask** *(rules-engine#293)*. They masked
+  every letter in place, so a name's length showed, and Partial kept the end of
+  every long value: "Bas Verhoeven" became `*** *****even`, `bas@example.nl`
+  became `***@*****le.nl` (found in the live test of 0.1.3). Now only a card,
+  account, phone or ID number keeps its format, and under Partial its last
+  four. Anything else is `*****`, or `*****@***.**` for an e-mail address,
+  whatever its length.
+
 ## 0.1.3 (2026-12-15)
 
 The first release from github.com/euredact/n8n-nodes-euredact. It bundles the

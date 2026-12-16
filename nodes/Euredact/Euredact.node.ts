@@ -21,6 +21,7 @@ import {
 	type Mode,
 	type Replacement,
 	ENTITY_TYPES,
+	countriesJson,
 	detect,
 	detectionJson,
 	reviewJson,
@@ -280,12 +281,14 @@ export class Euredact implements INodeType {
 					{
 						name: 'Mask',
 						value: 'mask',
-						description: 'Every letter and digit masked, separators kept: ***@*******.**',
+						description:
+							'A card, account, phone or ID number masked in its own format; anything else as ***** or *****@***.**, whatever its length',
 					},
 					{
 						name: 'Partial',
 						value: 'partial',
-						description: 'Masked, showing the last four of a long value: **** **** **** 7034',
+						description:
+							'As Mask, showing the last four of a card, account, phone or ID number: **** **** **** 7034',
 					},
 					{
 						name: 'Reversible Token',
@@ -435,6 +438,13 @@ export class Euredact implements INodeType {
 				const operation = this.getNodeParameter('operation', i) as string;
 				const text = this.getNodeParameter('text', i) as string;
 				const options = this.getNodeParameter('options', i, {}) as Options;
+				if (text === undefined || text === null) {
+					throw new NodeOperationError(this.getNode(), "'Text' is empty", {
+						itemIndex: i,
+						description:
+							"The 'Text' expression gives nothing for this item: check that the field it reads exists, e.g. {{ $json.body.text }} for a webhook.",
+					});
+				}
 				if (typeof text !== 'string') {
 					throw new NodeOperationError(this.getNode(), 'Text must be a string', { itemIndex: i });
 				}
@@ -525,6 +535,7 @@ export class Euredact implements INodeType {
 						types: [...new Set(found.map((d) => String(d.entityType)))].sort(),
 					};
 					json.redacted = result.redactedText;
+					if (countries.length === 0 && !asTool) json.inferredCountries = countriesJson(result);
 					// Without the uncertain spans' values: this output may go on to a model.
 					if (result.review) json.review = reviewJson(result.review, false);
 					if (tokens && !asTool) writeTokens(json, tokens, people, options);
@@ -539,11 +550,13 @@ export class Euredact implements INodeType {
 					json[field] = result.detections
 						.filter((d) => wanted === null || wanted.has(String(d.entityType)))
 						.map(detectionJson);
+					if (countries.length === 0 && !asTool) json.inferredCountries = countriesJson(result);
 					// Detect lists values in clear already, so the uncertain spans keep theirs.
 					if (result.review) json.review = reviewJson(result.review, true);
 				} else {
 					const { result, tokens, people } = await redactText();
 					json[field] = result.redactedText;
+					if (countries.length === 0 && !asTool) json.inferredCountries = countriesJson(result);
 					// Without the uncertain spans' values: the redacted text goes on to models.
 					if (result.review) json.review = reviewJson(result.review, false);
 					if (tokens && !asTool) writeTokens(json, tokens, people, options);

@@ -36,9 +36,11 @@ test("an empty text is no personal data", async () => {
 });
 
 test("text that is not a string stops the item, and continue on fail keeps going", async () => {
-  for (const bad of [42, null, { a: 1 }, ["x"]]) {
+  for (const bad of [42, { a: 1 }, ["x"]]) {
     await assert.rejects(run(context([{}], params({ text: bad }))), /Text must be a string/);
   }
+  // Nothing at all is an empty Text, and says so (rules-engine#295).
+  await assert.rejects(run(context([{}], params({ text: null }))), /'Text' is empty/);
   const [out] = await run(context([{}, {}], (i) => params({ text: i === 0 ? 42 : `IBAN ${IBAN}` }), { continueOnFail: true }));
   assert.equal(out[0].json.error, "Text must be a string");
   assert.equal(out[1].json.redacted, "IBAN [BANK_ACCOUNT]");
@@ -104,7 +106,8 @@ test("dates of birth are found only when asked for", async () => {
 
 test("mask and partial take a mask character", async () => {
   const [[m]] = await run(context([{}], params({ text: "mail jan@example.nl", replacement: "mask", options: { maskChar: "#" } })));
-  assert.equal(m.json.redacted, "mail ###@#######.##");
+  // An address is a fixed shape, whatever its length (rules-engine#293).
+  assert.equal(m.json.redacted, "mail #####@###.##");
   const [[p]] = await run(context([{}], params({ text: `IBAN ${IBAN}`, replacement: "partial", options: { maskChar: "•" } })));
   assert.equal(p.json.redacted, "IBAN •••• •••• •••• ••43 00");
 });

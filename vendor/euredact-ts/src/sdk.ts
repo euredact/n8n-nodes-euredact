@@ -221,6 +221,44 @@ function spanOntoOriginal(
   return placed.length ? [placed[0].start, placed[0].end] : [start, end];
 }
 /**
+ * The review block's content flags and the types behind each, as the gateway
+ * has them (euredact-inference core/confidence.py, CONTENT_FLAGS), pinned by
+ * `conformance/review_flags.json`.
+ * @internal Exported for the conformance test.
+ */
+export const CONTENT_FLAGS: Record<string, readonly string[]> = {
+  health: ["MEDICAL_CONDITION", "HEALTH_INSURANCE"],
+  special_category: ["SENSITIVE_ATTRIBUTE"],
+  biometric: ["BIOMETRIC_REF"],
+  identifiers: ["NATIONAL_ID", "PASSPORT", "TAX_ID", "SSN", "DRIVERS_LICENSE", "RESIDENCE_PERMIT"],
+  financial: ["BANK_ACCOUNT", "CREDIT_CARD"],
+};
+
+/**
+ * The kinds of data redacted in a result: the service's flags, and those of
+ * every type redacted, the ones the local rules masked before the call
+ * included. The service sees those only as placeholders, so it never flags
+ * them (rules-engine#297). The table's flags in its order, then any service
+ * flag it does not know, in the service's order.
+ * @internal Exported for the conformance test.
+ */
+export function reviewFlags(service: readonly string[], types: Iterable<string>): string[] {
+  const present = new Set(types);
+  const known = Object.entries(CONTENT_FLAGS)
+    .filter(([flag, members]) => service.includes(flag) || members.some(t => present.has(t)))
+    .map(([flag]) => flag);
+  return [...known, ...new Set(service.filter(f => !(f in CONTENT_FLAGS)))];
+}
+
+/**
+ * `review` with {@link reviewFlags} over `detections`, the result's.
+ * @internal Shared with cloud/batches.ts.
+ */
+export function withRedactedFlags(review: Review | null, detections: readonly Detection[]): Review | null {
+  return review ? { ...review, flags: reviewFlags(review.flags, detections.map(d => String(d.entityType))) } : null;
+}
+
+/**
  * The service's review block with its uncertain spans in the original's
  * offsets, placed as every other cloud span is (rules-engine#178).
  * @internal Shared with cloud/batches.ts.
@@ -562,6 +600,11 @@ export interface RestoreSource {
  * - its `RedactResult.tokens` alone, as stored apart: every token gets its
  *   exact value back, wherever it stands.
  *
+ * Either way, tokens are found in any case (`person_name_lk8sa`), and a
+ * person's id followed by form letters the tokens do not have
+ * (`PERSON_NAME_LK8Sz`) becomes the person's full name, as in a sentence the
+ * reply changed, letters and all (rules-engine#295).
+ *
  * Sentences are cut at line breaks and after `.`, `!` or `?` followed by
  * whitespace, in both texts alike, and compared with their surrounding
  * whitespace trimmed.
@@ -571,18 +614,33 @@ export function restore(text: string, tokens: Record<string, string> | RestoreSo
   const mapping: Record<string, string> = source ? source.tokens : (tokens as Record<string, string>);
   const keys = Object.keys(mapping);
   if (keys.length === 0) return text;
+  const names = personNames(mapping, source?.people);
+  // A person's id followed by form letters it does not have (a model changed
+  // or added one) is the person all the same (rules-engine#295).
+  const bareIds = Object.keys(names).filter(t => !FORM_LETTERS.test(t)).sort((a, b) => b.length - a.length);
   // Longest first so a token that is a prefix of another (custom pattern names
-  // allow it) cannot be matched short. The replacement is a function so `$&`
-  // and friends in the original values are literal.
-  keys.sort((a, b) => b.length - a.length);
-  const pattern = new RegExp(keys.map(escapeRegExp).join("|"), "g");
-  const names = source ? personNames(mapping, source.people) : {};
-  if (Object.keys(names).length === 0) return text.replace(pattern, m => mapping[m]);
-  const kept = new Set(sentences(source!.redactedText).filter((_, i) => i % 2 === 0).map(s => s.replace(EDGE_SPACE, "")));
+  // allow it) cannot be matched short; an id with unknown letters comes after
+  // the id's own forms and before the id alone. Any case matches, since a
+  // model may change it (rules-engine#295). The replacement is a function so
+  // `$&` and friends in the original values are literal.
+  const alternatives: [number, string][] = keys.map(t => [t.length, escapeRegExp(t)]);
+  for (const b of bareIds) alternatives.push([b.length + 0.5, escapeRegExp(b) + "[a-z]+"]);
+  alternatives.sort((a, b) => b[0] - a[0]);
+  const pattern = new RegExp(alternatives.map(a => a[1]).join("|"), "gi");
+  const byLower = new Map<string, string>();
+  for (const t of keys) if (!byLower.has(t.toLowerCase())) byLower.set(t.toLowerCase(), t);
+  const value = (found: string, useNames: boolean): string => {
+    const token = found in mapping ? found : byLower.get(found.toLowerCase());
+    if (token !== undefined) return useNames ? names[token] ?? mapping[token] : mapping[token];
+    const low = found.toLowerCase();
+    return names[bareIds.find(b => low.startsWith(b.toLowerCase()))!];
+  };
+  if (!source || Object.keys(names).length === 0) return text.replace(pattern, m => value(m, false));
+  const kept = new Set(sentences(source.redactedText).filter((_, i) => i % 2 === 0).map(s => s.replace(EDGE_SPACE, "")));
   const pieces = sentences(text);
   for (let i = 0; i < pieces.length; i += 2) {
     const exact = kept.has(pieces[i].replace(EDGE_SPACE, ""));
-    pieces[i] = pieces[i].replace(pattern, m => (exact ? mapping[m] : names[m] ?? mapping[m]));
+    pieces[i] = pieces[i].replace(pattern, m => value(m, !exact));
   }
   return pieces.join("");
 }
@@ -920,10 +978,25 @@ function applyAllowPatterns(
 }
 
 const MASK_STYLES = ["label", "mask", "partial"];
-/** How many letters and digits "partial" shows, and how many a value must have
- *  for any to be shown: a four-digit postcode is masked whole. */
+/** How many letters and digits "partial" shows of an identifier, and how many
+ *  it must have for any to be shown. */
 const PARTIAL_VISIBLE = 4;
 const PARTIAL_MINIMUM = 8;
+/** Identifiers: the types "mask" and "partial" mask in their own format, and
+ *  whose last four "partial" shows, as a card's or an account's ending is
+ *  printed so people can recognise it. Every other value is masked as a fixed
+ *  shape that tells nothing of its length (rules-engine#293). */
+const IDENTIFIER_TYPES = new Set([
+  "CREDIT_CARD", "BANK_ACCOUNT", "IBAN", "PHONE", "NATIONAL_ID", "SSN", "TAX_ID",
+  "VAT", "PASSPORT", "DRIVERS_LICENSE", "RESIDENCE_PERMIT", "HEALTH_INSURANCE",
+  "HEALTHCARE_PROVIDER", "CHAMBER_OF_COMMERCE", "INTERNAL_ID", "IMEI", "VIN",
+]);
+
+/** A value that is no identifier, masked as a fixed shape: `*****`, or
+ *  `*****@***.**` for an e-mail address, whatever its length. */
+function maskedWhole(kind: string, c: string): string {
+  return kind === "EMAIL" ? `${c.repeat(5)}@${c.repeat(3)}.${c.repeat(2)}` : c.repeat(5);
+}
 const ALNUM = /[\p{L}\p{N}]/u;
 
 function countAlnum(value: string): number {
@@ -1191,11 +1264,13 @@ export interface RedactOptions {
   excludeTypes?: string[] | null;
   /**
    * What replaces a detected value: `"label"` (the default, `[EMAIL]`),
-   * `"mask"` (every letter and digit replaced by `maskChar`, separators kept:
-   * `**** **** ****`) or `"partial"` (as `"mask"`, showing the last four letters
-   * or digits of a value that has at least eight: `**** **** **** 7034`). Not
-   * reversible; cannot be combined with `tokenize` or `referentialIntegrity`
-   * (rules-engine#218).
+   * `"mask"` (an identifier, such as a card, account, phone or ID number, in its
+   * own format with every letter and digit replaced by `maskChar`:
+   * `**** **** ****`; any other value as `*****`, or `*****@***.**` for an
+   * e-mail address, whatever its length) or `"partial"` (as `"mask"`, showing
+   * the last four letters or digits of an identifier that has at least eight:
+   * `**** **** **** 7034`). Not reversible; cannot be combined with `tokenize`
+   * or `referentialIntegrity` (rules-engine#218, #293).
    */
   maskStyle?: "label" | "mask" | "partial" | null;
   /** The character `"mask"` and `"partial"` write; default `"*"`. */
@@ -1403,10 +1478,15 @@ export class EuRedact {
       masking = null;
     } else {
       const c = char ?? "*";
-      masking = style === "mask"
-        ? { labelFor: (_det, value) => maskedValue(value, c, 0), key: `mask:${c}` }
-        : { labelFor: (_det, value) => maskedValue(value, c, countAlnum(value) >= PARTIAL_MINIMUM ? PARTIAL_VISIBLE : 0),
-            key: `partial:${c}` };
+      const visible = style === "partial" ? PARTIAL_VISIBLE : 0;
+      masking = {
+        labelFor: (det, value) => {
+          const kind = String(det.entityType);
+          if (!IDENTIFIER_TYPES.has(kind)) return maskedWhole(kind, c);
+          return maskedValue(value, c, countAlnum(value) >= PARTIAL_MINIMUM ? visible : 0);
+        },
+        key: `${style}:${c}`,
+      };
     }
     if (masking !== null && (options.tokenize || options.referentialIntegrity)) {
       throw new Error("maskStyle and replacement choose the replacement themselves; "
@@ -1560,15 +1640,18 @@ export class EuRedact {
     }
     return {
       ...local,
+      // Nothing inferred from the original text and so no country sent: the
+      // service's inference is the only one there is (rules-engine#295).
+      ...(codes.length === 0 && remote.inferredCountries.length > 0 ? { inferredCountries: remote.inferredCountries } : {}),
       redactedText: applyReplacements(text, people, masking?.labelFor ?? this.labelFor(false, tokenMapper)),
       detections: people,
       source: "cloud",
       tokens: tokenMapper ? tokenMapper.tokens : {},
       exempted,
       ...(remote.cloud ? { cloud: remote.cloud } : {}),
-      review: reviewOntoOriginal(remote.review, masked, text, labels, CloudError,
+      review: withRedactedFlags(reviewOntoOriginal(remote.review, masked, text, labels, CloudError,
         spans => exempt(text, cutAllowlisted(text, spans, allowed)[0], allowed, domains, excluded,
-          this.patternsFor(options))[0]),
+          this.patternsFor(options))[0]), people),
       ...(grouping && options.tokenize ? { people: named } : {}),
     };
   }
